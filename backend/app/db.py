@@ -1,15 +1,15 @@
 from collections.abc import Iterable
 from dataclasses import asdict
 from datetime import datetime
+from time import monotonic
 
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from redis import Redis
 
 from .tokens import Snapshot
 
-SNAPSHOT_STREAM = 'token-snapshots'
+SNAPSHOT_CHANNEL = 'solscope_snapshots'
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS tokens (
@@ -65,6 +65,17 @@ CREATE TABLE IF NOT EXISTS snapshot_outbox (
 );
 CREATE INDEX IF NOT EXISTS snapshot_outbox_pending_idx
     ON snapshot_outbox (snapshot_id) WHERE published_at IS NULL;
+CREATE OR REPLACE FUNCTION solscope_notify_snapshot() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify('solscope_snapshots', TG_TABLE_SCHEMA || ':' || NEW.snapshot_id::text);
+    RETURN NEW;
+END;
+$$;
+DROP TRIGGER IF EXISTS snapshot_outbox_notify ON snapshot_outbox;
+CREATE TRIGGER snapshot_outbox_notify
+    AFTER INSERT ON snapshot_outbox
+    FOR EACH ROW EXECUTE FUNCTION solscope_notify_snapshot();
 '''
 
 SNAPSHOT_FIELDS = tuple(name for name in Snapshot.__dataclass_fields__ if name != 'id')
@@ -192,25 +203,69 @@ class Database:
     def tracked_mints(self, source: str = 'live', limit: int | None = None) -> list[str]:
         return [row.mint for row in self.latest_tokens(source, limit, oldest_first=True)]
 
-    def publish_outbox(self, client: Redis, limit: int = 500) -> int:
-        # Commit only after XADD succeeds. A crash between them may repeat snapshot_id.
+    def last_positive_liquidity(self, source: str, mint: str, pool: str) -> float | None:
+        """Latest stored reserve for this pool. Uncommitted observations are invisible."""
         with self.connect() as connection:
-            lock = connection.execute('SELECT pg_try_advisory_xact_lock(3043083) AS acquired').fetchone()
-            if not lock['acquired']:
-                return 0
-            rows = connection.execute(
-                '''SELECT o.snapshot_id, s.source, s.mint
-                   FROM snapshot_outbox o JOIN token_snapshots s ON s.id = o.snapshot_id
-                   WHERE o.published_at IS NULL ORDER BY o.snapshot_id LIMIT %s''',
-                (limit,),
-            ).fetchall()
-            if rows:
-                with client.pipeline(transaction=True) as pipeline:
-                    for row in rows:
-                        pipeline.xadd(SNAPSHOT_STREAM, row)
-                    pipeline.execute()
-                connection.execute(
-                    'UPDATE snapshot_outbox SET published_at = clock_timestamp() WHERE snapshot_id = ANY(%s)',
-                    ([row['snapshot_id'] for row in rows],),
-                )
-        return len(rows)
+            row = connection.execute(
+                '''SELECT liquidity_usd FROM token_snapshots
+                   WHERE source = %s AND mint = %s AND pool = %s AND liquidity_usd > 0
+                   ORDER BY available_at DESC, id DESC LIMIT 1''',
+                (source, mint, pool),
+            ).fetchone()
+        return float(row['liquidity_usd']) if row else None
+
+    def current_schema(self) -> str:
+        with self.connect() as connection:
+            return connection.execute('SELECT current_schema() AS name').fetchone()['name']
+
+    def snapshot_listener(self) -> 'SnapshotListener':
+        return SnapshotListener(self.url, self.current_schema())
+
+
+class SnapshotListener:
+    """Blocking wait for a committed live snapshot in this schema.
+
+    Notifications are a wake-up only. A timeout lets the caller poll the outbox
+    and lane cursors, which remain the durable record if a notify is missed.
+    """
+
+    def __init__(self, url: str, schema: str):
+        self.url = url
+        self.schema = schema
+        self.connection = None
+
+    def connect(self) -> None:
+        self.close()
+        self.connection = psycopg.connect(self.url, autocommit=True, connect_timeout=5)
+        self.connection.execute(f'LISTEN {SNAPSHOT_CHANNEL}')
+
+    def close(self) -> None:
+        if self.connection is not None and not self.connection.closed:
+            self.connection.close()
+        self.connection = None
+
+    def wait(self, timeout: float) -> bool:
+        if timeout < 0:
+            raise ValueError('Snapshot wait timeout cannot be negative.')
+        if self.connection is None or self.connection.closed:
+            self.connect()
+        deadline = monotonic() + timeout
+        while True:
+            remaining = deadline - monotonic()
+            if remaining < 0:
+                return False
+            matched = False
+            saw_notify = False
+            for notify in self.connection.notifies(timeout=remaining, stop_after=1):
+                saw_notify = True
+                if self._matches(notify.payload):
+                    matched = True
+                    break
+            if matched:
+                return True
+            if not saw_notify:
+                return False
+
+    def _matches(self, payload: str) -> bool:
+        schema, separator, snapshot_id = payload.partition(':')
+        return separator == ':' and schema == self.schema and snapshot_id.isdigit()

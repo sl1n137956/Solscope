@@ -1,9 +1,9 @@
 import argparse
+import getpass
 import logging
 from time import monotonic, sleep
 
-from redis import Redis
-
+from .auth import assert_startup, hash_password, initialize as initialize_auth
 from .db import Database
 from .settings import settings
 
@@ -13,11 +13,30 @@ log = logging.getLogger(__name__)
 
 def main():
     parser = argparse.ArgumentParser(description='Solscope data and paper research jobs')
-    parser.add_argument('command', choices=('init', 'seed', 'collect', 'collect-once', 'paper', 'replay', 'model-worker'))
+    parser.add_argument(
+        'command',
+        choices=('init', 'seed', 'collect', 'collect-once', 'paper', 'replay', 'model-worker', 'serve', 'hash-password'),
+    )
     command = parser.parse_args().command
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    if command == 'hash-password':
+        password = getpass.getpass('Password: ')
+        confirm = getpass.getpass('Confirm password: ')
+        if password != confirm:
+            parser.error('Passwords did not match.')
+        try:
+            print(hash_password(password))
+        except ValueError as error:
+            parser.error(str(error))
+        return
+    if command == 'serve':
+        assert_startup(settings)
+        import uvicorn
+        uvicorn.run('app.main:app', host=settings.bind_host, port=settings.api_port)
+        return
     db = Database(settings.database_url)
     db.initialize()
+    initialize_auth(db)
     if command == 'seed':
         from .fixtures import demo_snapshots
 
@@ -55,13 +74,12 @@ def main():
     if command == 'paper':
         if settings.data_mode != 'live':
             parser.error('Set DATA_MODE=live for the paper worker, or run replay in demo mode')
-        paper.run_live(Redis.from_url(settings.redis_url, decode_responses=True), scorer_provider=registry.scorers)
+        paper.run_live(scorer_provider=registry.scorers)
     if command in ('collect', 'collect-once'):
         from .collector import Collector
 
         if settings.data_mode != 'live':
             parser.error('Set DATA_MODE=live to run the public collector')
-        redis_client = Redis.from_url(settings.redis_url, decode_responses=True)
         collector = Collector(
             db, api_key=settings.jupiter_api_key or None, rpc_url=settings.solana_rpc_url,
             priority_mints=paper.active_mints,
@@ -75,12 +93,6 @@ def main():
             except Exception as exc:
                 error = exc
                 log.error('Collection cycle failed with %s', type(exc).__name__)
-            try:
-                while published := db.publish_outbox(redis_client):
-                    log.info('Published %s snapshots', published)
-            except Exception as exc:
-                error = error or exc
-                log.error('Queue delivery failed with %s', type(exc).__name__)
             if error is not None and command == 'collect-once':
                 raise SystemExit(1)
             if command == 'collect-once':

@@ -12,7 +12,7 @@ from app import backtests
 from app.db import Database
 from app.fixtures import DEMO_AS_OF, demo_snapshots
 from app.forward import ForwardTester
-from app.model import ModelError, ModelRegistry
+from app.model import ModelError, ModelRegistry, failure_backoff, schedule_is_due
 from app.strategies import load_strategies
 
 
@@ -152,3 +152,78 @@ def test_live_performance_drift_persists_once_per_deployment(model_database, mon
     assert alert['confidence_warning']
     assert registry.detect_drift() is None
     assert len(registry.status()['alerts']) == 1
+
+
+def test_failure_backoff_retries_before_the_success_interval():
+    day = timedelta(hours=24)
+    assert failure_backoff(1, day) == timedelta(minutes=15)
+    assert failure_backoff(2, day) == timedelta(minutes=30)
+    assert failure_backoff(3, day) == timedelta(hours=1)
+    assert failure_backoff(20, day) == day
+    now = DEMO_AS_OF
+    assert schedule_is_due(now, None, 24) is True
+    legacy = {'attempted_at': now - timedelta(hours=1), 'next_attempt_at': None}
+    assert schedule_is_due(now, legacy, 24) is False
+    assert schedule_is_due(now, {**legacy, 'attempted_at': now - timedelta(hours=25)}, 24) is True
+    claimed = {'attempted_at': now - timedelta(hours=25), 'next_attempt_at': now + timedelta(minutes=10)}
+    assert schedule_is_due(now, claimed, 24) is False
+    assert schedule_is_due(now, {**claimed, 'next_attempt_at': now - timedelta(seconds=1)}, 24) is True
+
+
+def test_failed_training_retries_on_backoff_and_success_keeps_the_interval(model_database, monkeypatch):
+    registry = _registry(model_database, 'live')
+    calls = {'n': 0}
+
+    def boom():
+        calls['n'] += 1
+        raise ModelError('fit failed')
+
+    monkeypatch.setattr(registry, 'train', boom)
+    with pytest.raises(ModelError, match='fit failed'):
+        registry.train_if_due(24)
+    assert registry.train_if_due(24) is None
+    with registry.db.connect() as connection:
+        connection.execute("UPDATE model_schedule SET next_attempt_at = clock_timestamp() - interval '1 second'")
+    with pytest.raises(ModelError, match='fit failed'):
+        registry.train_if_due(24)
+    assert calls['n'] == 2
+    with registry.db.connect() as connection:
+        row = connection.execute('SELECT * FROM model_schedule WHERE source = %s', ('live',)).fetchone()
+    assert row['succeeded_at'] is None
+    assert row['failures'] == 2
+    assert timedelta(minutes=25) < row['next_attempt_at'] - row['attempted_at'] < timedelta(minutes=35)
+
+    def ok():
+        calls['n'] += 1
+        return {'id': 'trained'}
+
+    monkeypatch.setattr(registry, 'train', ok)
+    with registry.db.connect() as connection:
+        connection.execute("UPDATE model_schedule SET next_attempt_at = clock_timestamp() - interval '1 second'")
+    assert registry.train_if_due(24)['id'] == 'trained'
+    assert registry.train_if_due(24) is None
+    with registry.db.connect() as connection:
+        row = connection.execute('SELECT * FROM model_schedule WHERE source = %s', ('live',)).fetchone()
+    assert row['failures'] == 0
+    assert row['succeeded_at'] is not None
+    assert row['next_attempt_at'] - row['succeeded_at'] > timedelta(hours=23)
+
+
+def test_legacy_schedule_row_still_waits_out_the_interval(model_database, monkeypatch):
+    with model_database.connect() as connection:
+        connection.execute('DROP TABLE IF EXISTS model_schedule')
+        connection.execute(
+            'CREATE TABLE model_schedule (source text PRIMARY KEY, attempted_at timestamptz NOT NULL)',
+        )
+        connection.execute("INSERT INTO model_schedule VALUES ('live', clock_timestamp())")
+    registry = _registry(model_database, 'live')
+    with model_database.connect() as connection:
+        row = connection.execute('SELECT * FROM model_schedule').fetchone()
+    assert row['failures'] == 0
+    assert row['succeeded_at'] is None
+    assert row['next_attempt_at'] is None
+    monkeypatch.setattr(registry, 'train', lambda: {'id': 'later'})
+    assert registry.train_if_due(24) is None
+    with model_database.connect() as connection:
+        connection.execute("UPDATE model_schedule SET attempted_at = clock_timestamp() - interval '25 hours'")
+    assert registry.train_if_due(24)['id'] == 'later'

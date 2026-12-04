@@ -10,11 +10,9 @@ from typing import Literal
 
 from psycopg import OperationalError
 from psycopg.types.json import Jsonb
-from redis import Redis
-from redis.exceptions import RedisError, ResponseError
 
 from .analytics import display_points, summarize
-from .db import Database, READ_FIELDS, SNAPSHOT_STREAM
+from .db import Database, READ_FIELDS
 from .execution import Engine
 from .fixtures import DEMO_AS_OF
 from .strategies import StrategyConfig, load_strategies
@@ -23,8 +21,8 @@ from .tokens import Snapshot
 
 LOG = logging.getLogger(__name__)
 DEMO_FORWARD_START = DEMO_AS_OF - timedelta(hours=12)
-CONSUMER_GROUP = 'solscope-paper'
-CONSUMER_NAME = 'paper-worker'
+# Fallback when LISTEN misses a commit or the connection drops. Notify wake is much faster.
+SNAPSHOT_POLL_SECONDS = 2.0
 EVENT_TYPES = ('signal', 'filled', 'failed', 'blocked', 'cancelled', 'outcome')
 Scorer = Callable[[Snapshot], float | None]
 
@@ -149,7 +147,39 @@ class ForwardTester:
                 if lane['model_version'] is not None and scorer is None:
                     continue
                 count += self._advance_lane(connection, lane, scorer, batch_size)
+            if self.mode == 'live':
+                self._ack_outbox(connection, list(known_scorers))
             return count
+
+    def _ack_outbox(self, connection, runnable_models: list[str]) -> None:
+        """Ack snapshots every runnable lane has consumed, or that sit outside its window.
+
+        Lane cursors updated earlier in this transaction are the exactly-once record.
+        A crash rolls the acknowledgement back with those cursors.
+        """
+        connection.execute(
+            '''UPDATE snapshot_outbox AS outbox
+               SET published_at = clock_timestamp()
+               WHERE published_at IS NULL
+                 AND EXISTS (
+                     SELECT 1 FROM token_snapshots AS snap
+                     WHERE snap.id = outbox.snapshot_id AND snap.source = %(source)s
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1
+                     FROM token_snapshots AS snap
+                     JOIN forward_runs AS lane ON lane.source = snap.source AND lane.enabled
+                     WHERE snap.id = outbox.snapshot_id
+                       AND (lane.model_version IS NULL OR lane.model_version = ANY(%(models)s::text[]))
+                       AND (lane.end_at IS NULL OR snap.available_at < lane.end_at)
+                       AND snap.available_at > lane.started_at
+                       AND (
+                           lane.last_snapshot_id IS NULL
+                           OR (snap.available_at, snap.id) > (lane.latest_at, lane.last_snapshot_id)
+                       )
+                 )''',
+            {'source': self.mode, 'models': runnable_models},
+        )
 
     def _advance_lane(self, connection, lane: dict, scorer: Scorer | None, batch_size: int) -> int:
         rows = connection.execute(
@@ -227,45 +257,22 @@ class ForwardTester:
             ).fetchall()
         return list(dict.fromkeys(mint for key in ('positions', 'orders') for row in rows for mint in row[key]))
 
-    def pump_once(
-        self, redis_client: Redis, *, stream: str = SNAPSHOT_STREAM, group: str = CONSUMER_GROUP,
-        scorer_provider: Callable[[], Mapping[str, Scorer]] | None = None, block_ms: int = 3_000,
-    ) -> int:
-        try:
-            redis_client.xgroup_create(stream, group, id='$', mkstream=True)
-        except ResponseError as exc:
-            if 'BUSYGROUP' not in str(exc):
-                raise
-        deliveries = redis_client.xreadgroup(group, CONSUMER_NAME, {stream: '0-0'}, count=250)
-        if not any(entries for _, entries in deliveries):
-            deliveries = redis_client.xreadgroup(
-                group, CONSUMER_NAME, {stream: '>'}, count=250, block=block_ms if block_ms > 0 else None,
-            )
-        processed = self._drain(scorer_provider() if scorer_provider else None)
-        message_ids = [message_id for _, entries in deliveries for message_id, _ in entries]
-        if message_ids:
-            redis_client.xack(stream, group, *message_ids)
-        return processed
-
-    def run_live(
-        self, redis_client: Redis, scorer_provider: Callable[[], Mapping[str, Scorer]] | None = None,
-    ) -> None:
+    def run_live(self, scorer_provider: Callable[[], Mapping[str, Scorer]] | None = None) -> None:
+        """Wake from Postgres NOTIFY and poll on a short timeout so a missed notify still catches up."""
         if self.mode != 'live':
             raise ValueError('Live paper worker requires the live data mode.')
         self.sync_strategies()
+        listener = self.db.snapshot_listener()
         while True:
             try:
-                self.pump_once(redis_client, scorer_provider=scorer_provider)
-            except RedisError as error:
-                LOG.warning('Paper queue unavailable (%s); using database catch-up', type(error).__name__)
-                try:
-                    self._drain(scorer_provider() if scorer_provider else None)
-                except OperationalError as db_error:
-                    LOG.warning('Paper database unavailable (%s)', type(db_error).__name__)
-                sleep(3)
+                processed = self._drain(scorer_provider() if scorer_provider else None)
+                if processed:
+                    LOG.info('Advanced %s live snapshots', processed)
+                listener.wait(SNAPSHOT_POLL_SECONDS)
             except OperationalError as error:
                 LOG.warning('Paper database unavailable (%s)', type(error).__name__)
-                sleep(3)
+                listener.close()
+                sleep(SNAPSHOT_POLL_SECONDS)
 
     def lane_report(self, run_id: str, *, connection=None) -> dict | None:
         if connection is None:

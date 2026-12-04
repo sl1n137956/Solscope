@@ -90,7 +90,7 @@ export const segments: Segment[] = ["train", "validation", "test"];
 export const segmentLabels: Record<Segment, string> = { train: "Train", validation: "Validation", test: "Untouched test" };
 
 export async function researchFetch<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(path, { cache: "no-store", ...options });
+  const response = await apiFetch(path, options);
   if (!response.ok) {
     const data = await response.json().catch(() => null);
     throw new Error(typeof data?.detail === "string" ? data.detail : "Unable to load research data. Please try again.");
@@ -129,5 +129,6 @@ export function ruleDisplay(rule: Rule) {
   const value = rule.feature.endsWith("_usd") ? formatCurrency(rule.value) : formatNumber(rule.value) + unit;
   return { label, threshold: `${operator} ${value}` };
 }
+import { apiFetch } from "./api-client";
 import { formatCurrency, formatNumber } from "./format";
 

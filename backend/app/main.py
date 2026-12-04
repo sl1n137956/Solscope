@@ -3,10 +3,10 @@ from datetime import date, datetime, timedelta, timezone
 from statistics import median
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field
 
-from . import backtests
+from . import auth, backtests
 
 from .db import Database
 from .settings import settings
@@ -19,7 +19,9 @@ feed_risk = Risk()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    auth.assert_startup(settings)
     db.initialize()
+    auth.initialize(db)
     backtests.initialize(db)
     _paper().initialize()
     _models().initialize()
@@ -29,11 +31,37 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title='Solscope Paper Research', version='1.0', lifespan=lifespan)
 
 
+@app.middleware('http')
+async def require_session(request: Request, call_next):
+    return await auth.enforce(request, call_next, db, settings)
+
+
 @app.get('/api/health')
 def health():
     with db.connect() as connection:
         connection.execute('SELECT 1')
     return {'status': 'ok', 'mode': settings.data_mode}
+
+
+@app.get('/api/session')
+def session(request: Request, response: Response):
+    return auth.session_payload(db, request, response, settings)
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=256)
+
+
+@app.post('/api/login')
+def login(body: LoginRequest, request: Request, response: Response):
+    return auth.login(db, request, response, settings, body.username, body.password)
+
+
+@app.post('/api/logout')
+def logout(request: Request, response: Response):
+    auth.logout(db, request, response, settings)
+    return {'authenticated': False}
 
 
 @app.get('/api/tokens')

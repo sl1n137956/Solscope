@@ -1,5 +1,6 @@
 import { ArrowDownLeft, ArrowUpRight, Bell, BellOff, Pause, Play, Radio, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { apiFetch } from '../api-client';
 import { formatCurrency, formatPrice } from '../format';
 import './market-activity.css';
 import { MarketPulse } from './MarketPulse';
@@ -82,7 +83,7 @@ export function MarketActivity() {
       const controller = new AbortController();
       current = controller;
       try {
-        const response = await fetch('/api/market-activity', {
+        const response = await apiFetch('/api/market-activity', {
           cache: 'no-store',
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
         });

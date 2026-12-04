@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { BrainCircuit, CircleAlert, FlaskConical, History, ShieldCheck } from "lucide-react";
+import { apiFetch } from "../api-client";
 import { formatCurrency, formatNumber, formatPercent } from "../format";
 import { ApprovalTimeline, PendingApprovalTimeline, ResultMode, type ApprovalRequirements, type Evidence, type Mode, type PaperEvidence } from "./approval-timeline";
 
@@ -44,7 +45,7 @@ export default function Models() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const refresh = useCallback(async () => {
-    const reply = await fetch("/api/models", {cache:"no-store"});
+    const reply = await apiFetch("/api/models");
     if (!reply.ok) throw new Error("The model registry is unavailable.");
     setData(await reply.json());
   }, []);
@@ -58,7 +59,7 @@ export default function Models() {
   async function action(name: string, id?: string) {
     setBusy(name); setError("");
     try {
-      const reply = await fetch("/api/models/" + name, {
+      const reply = await apiFetch("/api/models/" + name, {
         method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({version_id:id}),
       });
       const result = await reply.json();
