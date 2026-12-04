@@ -1,0 +1,14 @@
+id: turnover-breakout
+name: Turnover Breakout
+description: Look for early gains in pools with sustained trading volume.
+entry_rules:
+  - { feature: volume_to_liquidity, op: ">=", value: 0.43 }
+  - { feature: price_change_5m_pct, op: ">=", value: 3 }
+  - { feature: age_minutes, op: "<=", value: 180 }
+exit_rules:
+  - { feature: price_change_5m_pct, op: "<=", value: -8 }
+take_profit_pct: 28
+stop_loss_pct: 16
+max_hold_minutes: 120
+position_size_usd: 250
+max_positions: 6

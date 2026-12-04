@@ -1,0 +1,99 @@
+.collection-coverage {
+  margin-block: 0 14px;
+  background: linear-gradient(100deg, #badf8610 0, transparent 48%), var(--surface);
+}
+
+.collection-coverage summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 47px;
+  padding: 8px 14px;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  border-radius: inherit;
+}
+
+.collection-coverage summary::-webkit-details-marker { display: none; }
+
+.collection-coverage summary:hover { background: #c9e9bc08; }
+.collection-coverage summary:focus-visible { outline-offset: -3px; }
+
+.coverage-title,
+.coverage-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.coverage-title {
+  font-size: 13px;
+  font-weight: 620;
+  min-width: 0;
+}
+
+.coverage-title svg { color: var(--accent); flex: none; }
+.coverage-summary { flex-wrap: wrap; justify-content: end; }
+.coverage-count { color: var(--muted); font: 11px/1.3 var(--font-mono); }
+.coverage-chevron { color: var(--muted); flex: none; transition: transform .18s ease; }
+.collection-coverage[open] .coverage-chevron { transform: rotate(180deg); }
+
+.coverage-body {
+  display: grid;
+  gap: 11px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--border);
+}
+
+.coverage-status {
+  margin: 0;
+  font-size: 13px;
+  color: var(--warning);
+}
+
+.coverage-timestamps,
+.coverage-metrics {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+}
+
+.coverage-timestamps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.coverage-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+.coverage-timestamps > div,
+.coverage-metrics > div {
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-raised);
+}
+
+.coverage-timestamps dt,
+.coverage-metrics dt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.coverage-timestamps dd,
+.coverage-metrics dd {
+  margin: 2px 0 0;
+  color: var(--text);
+  font: 12px/1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 620px) {
+  .coverage-summary { gap: 6px; }
+  .coverage-count { display: none; }
+  .coverage-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coverage-chevron { transition: none; }
+}
