@@ -59,9 +59,39 @@ CREATE TABLE IF NOT EXISTS model_alerts (
 );
 CREATE TABLE IF NOT EXISTS model_schedule (
     source text PRIMARY KEY CHECK (source IN ('live', 'demo')),
-    attempted_at timestamptz NOT NULL
+    attempted_at timestamptz NOT NULL,
+    succeeded_at timestamptz,
+    failures integer NOT NULL DEFAULT 0,
+    next_attempt_at timestamptz
 );
+ALTER TABLE model_schedule ADD COLUMN IF NOT EXISTS succeeded_at timestamptz;
+ALTER TABLE model_schedule ADD COLUMN IF NOT EXISTS failures integer NOT NULL DEFAULT 0;
+ALTER TABLE model_schedule ADD COLUMN IF NOT EXISTS next_attempt_at timestamptz;
 '''
+
+# A failed attempt retries on this backoff, doubling until it reaches the success interval.
+RETRY_BASE = timedelta(minutes=15)
+
+
+def failure_backoff(failures: int, interval: timedelta) -> timedelta:
+    """How long to wait after a failed attempt. Never longer than the success interval."""
+    if failures < 1:
+        raise ValueError('Failure count must be positive.')
+    if interval <= timedelta(0):
+        raise ValueError('Retrain interval must be positive.')
+    steps = min(failures - 1, 8)
+    return min(RETRY_BASE * (2 ** steps), interval)
+
+
+def schedule_is_due(now: datetime, row: dict | None, interval_hours: int) -> bool:
+    """Due when no claim is outstanding. Legacy rows use attempted_at as that claim."""
+    if interval_hours < 1:
+        raise ValueError('Retrain interval must be at least one hour.')
+    if row is None:
+        return True
+    if row['next_attempt_at'] is not None:
+        return now >= row['next_attempt_at']
+    return now - row['attempted_at'] >= timedelta(hours=interval_hours)
 
 
 class ModelError(ValueError):
@@ -180,17 +210,63 @@ class ModelRegistry:
         return run_backtest(policy, rows, warmup=warmup, score=score, minimum_score=threshold)['metrics']
 
     def train_if_due(self, interval_hours: int):
+        """Train when the success interval has elapsed. Failures retry on backoff.
+
+        The claim is the full interval so a second worker does not start the same run.
+        A raised error shortens the claim to the backoff. A killed process keeps the
+        interval claim and does not hot-loop.
+        """
+        if interval_hours < 1:
+            raise ValueError('Retrain interval must be at least one hour.')
         with self.db.connect() as connection:
             self._lock(connection)
             now = connection.execute('SELECT clock_timestamp() AS now').fetchone()['now']
-            last = connection.execute('SELECT attempted_at FROM model_schedule WHERE source = %s', (self.mode,)).fetchone()
-            if last and now - last['attempted_at'] < timedelta(hours=interval_hours):
+            row = connection.execute('SELECT * FROM model_schedule WHERE source = %s', (self.mode,)).fetchone()
+            if not schedule_is_due(now, row, interval_hours):
                 return None
             connection.execute(
-                '''INSERT INTO model_schedule VALUES (%s, %s)
-                   ON CONFLICT (source) DO UPDATE SET attempted_at = EXCLUDED.attempted_at''', (self.mode, now),
+                '''INSERT INTO model_schedule (source, attempted_at, succeeded_at, failures, next_attempt_at)
+                   VALUES (%s, %s, %s, %s, %s)
+                   ON CONFLICT (source) DO UPDATE SET
+                     attempted_at = EXCLUDED.attempted_at,
+                     next_attempt_at = EXCLUDED.next_attempt_at''',
+                (self.mode, now, row['succeeded_at'] if row else None, int(row['failures']) if row else 0,
+                 now + timedelta(hours=interval_hours)),
             )
-        return self.train()
+        try:
+            result = self.train()
+        except Exception:
+            self._record_training_failure(interval_hours)
+            raise
+        self._record_training_success(interval_hours)
+        return result
+
+    def _record_training_failure(self, interval_hours: int) -> None:
+        with self.db.connect() as connection:
+            self._lock(connection)
+            now = connection.execute('SELECT clock_timestamp() AS now').fetchone()['now']
+            row = connection.execute(
+                'SELECT failures FROM model_schedule WHERE source = %s', (self.mode,),
+            ).fetchone()
+            failures = (int(row['failures']) if row else 0) + 1
+            delay = failure_backoff(failures, timedelta(hours=interval_hours))
+            connection.execute(
+                '''UPDATE model_schedule
+                   SET failures = %s, attempted_at = %s, next_attempt_at = %s
+                   WHERE source = %s''',
+                (failures, now, now + delay, self.mode),
+            )
+
+    def _record_training_success(self, interval_hours: int) -> None:
+        with self.db.connect() as connection:
+            self._lock(connection)
+            now = connection.execute('SELECT clock_timestamp() AS now').fetchone()['now']
+            connection.execute(
+                '''UPDATE model_schedule
+                   SET failures = 0, attempted_at = %s, succeeded_at = %s, next_attempt_at = %s
+                   WHERE source = %s''',
+                (now, now, now + timedelta(hours=interval_hours), self.mode),
+            )
 
     def _start_next_trial(self, connection, baseline_id):
         if connection.execute(

@@ -331,6 +331,38 @@ h1, h2, h3, p { margin: 0; }
   .metric-card { padding: 11px; }
   .page-header { flex-wrap: wrap; }
 }
+.sign-out { width: 100%; margin-top: 8px; }
+.login-screen {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.login-card {
+  width: min(100%, 420px);
+  display: grid;
+  gap: 16px;
+  padding: 28px 24px;
+}
+.login-card h1 {
+  font-size: 1.8rem;
+  font-weight: 620;
+  letter-spacing: -.04em;
+  line-height: 1.1;
+}
+.login-card p { margin-top: 6px; }
+.login-card label { display: grid; gap: 6px; color: var(--muted); font-size: 14px; font-weight: 550; }
+.login-card input {
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+}
+.login-card .button { width: 100%; }
+@media (max-width: 690px) {
+  .sign-out { width: auto; margin: 8px 0 0; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
 }

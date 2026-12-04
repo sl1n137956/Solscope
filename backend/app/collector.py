@@ -101,6 +101,41 @@ def _pinned(snapshot: Snapshot | None) -> bool:
     return bool(snapshot and (snapshot.provenance.get('pool_pinned') or snapshot.provenance.get('market')))
 
 
+def _selected_pool(mint: str, token: dict, market: dict, previous: Snapshot | None) -> str:
+    return _gecko_pool(market) or (previous.pool if previous else _jupiter_pool(token)) or mint
+
+
+def _positive_amount(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+        return None
+    return float(value)
+
+
+def _carried_positive_liquidity(previous: Snapshot | None, pool: str) -> float | None:
+    """Liquidity already known for this pool. Later snapshots are not consulted."""
+    if previous is None or previous.pool != pool:
+        return None
+    current = _positive_amount(previous.liquidity_usd)
+    if current is not None:
+        return current
+    return _positive_amount(previous.provenance.get('last_positive_liquidity_usd'))
+
+
+def _pool_status(
+    price: float | None, liquidity: float | None, prior_positive: float | None,
+) -> tuple[Literal['active', 'inactive', 'rugged', 'unknown'], str]:
+    if price is not None and price > 0 and liquidity is not None and liquidity > 0:
+        return 'active', 'positive_reserves'
+    # A parsed reserve of exactly zero is an observation. A missing reserve is not.
+    if liquidity == 0:
+        if prior_positive is not None:
+            return 'rugged', 'drained_after_positive_reserves'
+        return 'inactive', 'zero_reserves_without_prior_liquidity'
+    if liquidity is not None and liquidity > 0:
+        return 'unknown', 'reserves_present_without_positive_price'
+    return 'unknown', 'reserves_not_observed'
+
+
 def _mint_risk(rpc: dict, audit: dict) -> tuple[bool | None, bool | None, Literal['pass', 'fail', 'unknown']]:
     data = _object(rpc.get('data'))
     parsed = _object(data.get('parsed'))
@@ -139,26 +174,28 @@ def _snapshot(
     market: dict,
     rpc: dict,
     previous: Snapshot | None,
+    *,
+    prior_positive_liquidity: float | None = None,
 ) -> Snapshot:
     price_data = _object(market.get('attributes'))
     jup_first = _date(_object(token.get('firstPool')).get('createdAt'))
     observed_first = _date(price_data.get('pool_created_at'))
     prior_first = previous.first_pool_at if previous is not None else None
     first_pool_at = min((stamp for stamp in (jup_first, observed_first, prior_first) if stamp), default=observed_at)
-    pool = _gecko_pool(market) or (previous.pool if previous else _jupiter_pool(token)) or mint
+    pool = _selected_pool(mint, token, market, previous)
     mint_revoked, freeze_revoked, risk = _mint_risk(rpc, _object(token.get('audit')))
     liquidity = _number(price_data.get('reserve_in_usd'))
     price = _number(price_data.get('base_token_price_usd'))
+    prior_positive = _carried_positive_liquidity(previous, pool)
+    if prior_positive is None:
+        prior_positive = _positive_amount(prior_positive_liquidity)
+    status, status_basis = _pool_status(price, liquidity, prior_positive)
+    last_positive = float(liquidity) if liquidity is not None and liquidity > 0 else prior_positive
     volume = _object(price_data.get('volume_usd'))
     transactions = _object(_object(price_data.get('transactions')).get('m5'))
     sells = _count(transactions.get('sells'))
     sellers = _count(transactions.get('sellers'))
     pool_pinned = bool(market) or _pinned(previous)
-    status: Literal['active', 'inactive', 'unknown'] = 'unknown'
-    if price is not None and price > 0 and liquidity is not None and liquidity > 0:
-        status = 'active'
-    elif liquidity == 0:
-        status = 'inactive'
     if risk == 'pass' and (status != 'active' or not token or not sells or sellers is None or sellers < 2):
         risk = 'unknown'
     jupiter_price = _number(token.get('usdPrice')) if not pool_pinned else None
@@ -192,6 +229,9 @@ def _snapshot(
             'age_basis': 'earliest_observed_pool_or_discovery',
             'risk_method': 'mint_controls_and_observed_pool_sells',
             'pool_fee_pct': _number(price_data.get('pool_fee_percentage'), maximum=100),
+            'status_basis': status_basis,
+            'last_positive_liquidity_usd': last_positive,
+            'prior_positive_liquidity_usd': prior_positive if status == 'rugged' else None,
         },
     )
 
@@ -313,14 +353,33 @@ class Collector:
         seen_markets = {mint for row in markets if (mint := _gecko_mint(row))}
         accounts = self._mint_accounts(mints)
         observed_at = datetime.now(timezone.utc)
+
+        def included(mint: str) -> bool:
+            # Keep every mint we could observe, including drained pools and quiet revisits.
+            return bool(
+                mint in jupiter_tokens or mint in seen_markets or accounts.get(mint)
+                or (mint in previous and previous[mint].pool in queried_pools)
+            )
+
         rows = (
-            _snapshot(mint, observed_at, jupiter_tokens.get(mint, {}), gecko_metadata.get(mint, {}),
-                      market_map.get(mint, {}), accounts.get(mint, {}), previous.get(mint))
-            for mint in mints
-            if mint in jupiter_tokens or mint in seen_markets or accounts.get(mint)
-            or (mint in previous and previous[mint].pool in queried_pools)
+            self._observed_snapshot(mint, observed_at, jupiter_tokens.get(mint, {}), gecko_metadata.get(mint, {}),
+                                    market_map.get(mint, {}), accounts.get(mint, {}), previous.get(mint))
+            for mint in mints if included(mint)
         )
         return self.db.store_snapshots(rows)
+
+    def _observed_snapshot(self, mint, observed_at, token, metadata, market, rpc, previous):
+        prior = None
+        if _number(_object(market.get('attributes')).get('reserve_in_usd')) == 0:
+            pool = _selected_pool(mint, token, market, previous)
+            # The carried value already lives on the previous snapshot. Ask Postgres only
+            # when that chain does not prove the pool once had reserves, so older rows
+            # recorded before this classification still count.
+            if _carried_positive_liquidity(previous, pool) is None:
+                prior = self.db.last_positive_liquidity('live', mint, pool)
+        return _snapshot(
+            mint, observed_at, token, metadata, market, rpc, previous, prior_positive_liquidity=prior,
+        )
 
 
 def _by_mint(tokens: list[dict]) -> dict[str, dict]:

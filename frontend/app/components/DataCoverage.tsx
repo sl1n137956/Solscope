@@ -2,6 +2,7 @@
 
 import { Activity, ChevronDown, Clock3, Database } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { apiFetch } from '../api-client';
 import { formatDate, formatNumber } from '../format';
 import './data-coverage.css';
 
@@ -36,7 +37,7 @@ export function DataCoverage() {
       request = controller;
       const timeout = window.setTimeout(() => controller.abort(), 10_000);
       try {
-        const response = await fetch('/api/data-coverage', { cache: 'no-store', signal: controller.signal });
+        const response = await apiFetch('/api/data-coverage', { signal: controller.signal });
         if (!response.ok) throw new Error('Coverage is unavailable');
         const next: CoveragePayload = await response.json();
         if (!stopped) {

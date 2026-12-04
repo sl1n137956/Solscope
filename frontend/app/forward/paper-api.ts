@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { apiFetch } from '../api-client';
 
 export interface PaperMetrics {
   total_return_pct: number;
@@ -79,7 +80,7 @@ export interface TradeEvent {
 }
 
 export async function paperRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(url, { cache: 'no-store', ...options });
+  const response = await apiFetch(url, options);
   if (!response.ok) {
     const body: { detail?: unknown } | null = await response.json().catch(() => null);
     throw new Error(typeof body?.detail === 'string' ? body.detail : `Request failed (${response.status}).`);

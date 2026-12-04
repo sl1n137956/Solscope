@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
+import { apiFetch } from '../api-client';
 import type { FeedPayload, TokenSnapshot } from '../feed-types';
 import { formatCompact, formatCurrency, formatDate, formatNumber, formatPercent, formatPrice } from '../format';
 import { DataCoverage } from './DataCoverage';
@@ -338,7 +339,7 @@ export function TokenFeed({ initial }: { initial: FeedPayload | null }) {
     request.current = controller;
     setRefreshing(true);
     try {
-      const response = await fetch('/api/tokens', {
+      const response = await apiFetch('/api/tokens', {
         cache: 'no-store',
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
       });

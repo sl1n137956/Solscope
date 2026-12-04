@@ -4,7 +4,7 @@ Solscope is a Solana memecoin research and paper-trading workspace. It stores to
 
 ## Setup
 
-Requirements are Docker Compose, Python 3.12, and Node.js 22 or newer. Run these commands at the repository root.
+Requirements are Python 3.12, Node.js 22 or newer, and Postgres 14 or newer. Docker Compose can start Postgres for local development. Redis is not used. Run these commands at the repository root.
 
 ```sh
 cp .env.example .env
@@ -13,8 +13,29 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r backend/requirements.txt
 cd backend
 ../.venv/bin/python -m app.cli seed
-../.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8011
+../.venv/bin/python -m app.cli serve
 ```
+
+`serve` listens on `BIND_HOST` and `API_PORT` (defaults `127.0.0.1` and `8011`). A loopback bind starts without a password. Any other bind, including `0.0.0.0` or `uvicorn --host` pointed at a non-loopback address, refuses to start until both admin variables below are set. For reload during local development, `uvicorn app.main:app --host 127.0.0.1 --port 8011` is equivalent while `BIND_HOST` stays on loopback.
+
+### Sign-in
+
+The workspace is a single admin account. There is no external identity provider. Generate a scrypt password hash and put it in `.env`:
+
+```sh
+cd backend
+../.venv/bin/python -m app.cli hash-password
+```
+
+```
+ADMIN_USER=admin
+ADMIN_PASSWORD_HASH=scrypt:32768:8:1:...
+BIND_HOST=127.0.0.1
+```
+
+Set `BIND_HOST` to the address you actually listen on before exposing the host. The password hash uses scrypt with N=32768, r=8, p=1. Sign-in sets an HttpOnly session cookie (`solscope_session`) that lasts `SESSION_TTL_HOURS` (default 12). State-changing requests must send the matching `X-CSRF-Token` from `GET /api/session`, and the browser origin must match the request host or the forwarded host from the Next.js proxy. Failed sign-ins are limited to `LOGIN_MAX_FAILURES` per `LOGIN_WINDOW_SECONDS` for each client address (defaults 5 and 900) and the counters live in Postgres. `COOKIE_SECURE=always` when a reverse proxy terminates TLS and the app sees plain HTTP. `PUBLIC_ORIGIN` is only needed when the browser origin host is neither the API host nor `X-Forwarded-Host`. `GET /api/health` stays open. Every other API route, including model approval, rollback, and backtest runs, requires the session once credentials are set.
+
+Next.js redirects unauthenticated page loads to `/login`. If Next.js is reached on a non-loopback host while credentials are unset, it returns 503 instead of opening the dashboard.
 
 In another terminal, start Next.js.
 
@@ -49,7 +70,7 @@ The implementation uses documented public endpoints. Official references were ch
 
 No endpoint in v1 requires a paid key. DexScreener documents keyless pair data, but its Cloud requests returned HTTP 403 during validation. [DexScreener reference](https://docs.dexscreener.com/api/reference)
 
-Launch discovery follows provider pool windows and begins when collection starts. Holder concentration uses Jupiter's provider metric and may be unavailable on very new tokens. The honeypot screen uses at least two recent observed sellers on the selected pool and known on-chain token controls. It can miss restrictions, liquidity manipulation, and malicious behavior. Missing evidence fails eligibility. Postgres keeps discovered and inactive tokens plus their snapshots. Redis carries snapshot IDs to the worker from a durable Postgres outbox.
+Launch discovery follows provider pool windows and begins when collection starts. Holder concentration uses Jupiter's provider metric and may be unavailable on very new tokens. The honeypot screen uses at least two recent observed sellers on the selected pool and known on-chain token controls. It can miss restrictions, liquidity manipulation, and malicious behavior. Missing evidence fails eligibility. Postgres keeps every discovered token, including inactive and rugged ones, plus their snapshots. A live insert also writes `snapshot_outbox` and sends `NOTIFY solscope_snapshots`. The paper worker wakes on that notification and polls every 2 seconds if it was missed. A pool is `rugged` only when this observation's reserves are exactly zero and an earlier snapshot of the same pool, already stored at decision time, had positive liquidity. A quiet pool that still has reserves stays `active`. A zero-reserve pool with no such history stays `inactive`. A missing quote stays `unknown`. The basis is stored on the snapshot provenance (`status_basis`, `prior_positive_liquidity_usd`).
 
 ## Strategy backtests
 
@@ -63,19 +84,31 @@ Results include the equity curve, net return, win rate, drawdown, profit factor,
 
 ## Forward paper trading
 
-Run `../.venv/bin/python -m app.cli paper` from `backend/` in live mode, alongside the collector. Each strategy version has its own simulated balance. Redis wakes the worker and Postgres checkpoints each lane and its events atomically. The worker replays any missed committed snapshots in availability order. Use `../.venv/bin/python -m app.cli replay` for the held-forward demo cohort, or start it from the Forward Tests page. Forward results compare against the same strategy version's validation run. The performance warning triggers when mean forward P&L per settled trade trails validation by more than the greater of $5 or half the magnitude of validation expectancy.
+Run `../.venv/bin/python -m app.cli paper` from `backend/` in live mode, alongside the collector. Each strategy version has its own simulated balance. Postgres `NOTIFY` wakes the worker. Each lane's cursor, its events, and the outbox acknowledgement commit in one transaction, so a crash does not acknowledge work that did not advance. The worker replays any missed committed snapshots from those cursors after downtime. Use `../.venv/bin/python -m app.cli replay` for the held-forward demo cohort, or start it from the Forward Tests page. Forward results compare against the same strategy version's validation run. The performance warning triggers when mean forward P&L per settled trade trails validation by more than the greater of $5 or half the magnitude of validation expectancy.
+
+## Existing databases
+
+Starting `serve`, `init`, `paper`, `collect`, or the API applies additive schema changes. It does not rewrite stored snapshots or drop tables.
+
+- Trigger `snapshot_outbox_notify` on `snapshot_outbox`, which emits `NOTIFY solscope_snapshots`.
+- `model_schedule.succeeded_at`, `failures`, and `next_attempt_at`. An existing `attempted_at` still waits out the retrain interval.
+- `admin_sessions` and `login_attempts`.
+
+Older `published_at` values stay as the previous handoff time. Pending outbox rows are acknowledged as the paper worker catches up. Lane cursors remain the exactly-once record, so a worker that was behind still replays committed snapshots. `REDIS_URL` is ignored if it is still in `.env`. Stop Redis after the API and the paper worker have been restarted.
+
+Snapshots already stored as `inactive` with zero liquidity are left as recorded. The next live observation of that same pool is `rugged` when any earlier stored snapshot of the pool had positive liquidity.
 
 ## Verification
 
-With Docker Compose running, use `TEST_DATABASE_URL=postgresql://solana:solana@127.0.0.1:55432/solana ../.venv/bin/python -m pytest -q` from `backend/`. Tests use isolated schemas. Run `npm run typecheck` and `npm run build` from `frontend/`.
+With Postgres running, use `TEST_DATABASE_URL=postgresql://solana:solana@127.0.0.1:55432/solana ../.venv/bin/python -m pytest -q` from `backend/`. Tests use isolated schemas. Run `npm run typecheck` and `npm run build` from `frontend/`.
 
 ## Adaptive model
 
-In live mode, run `../.venv/bin/python -m app.cli model-worker` from `backend/` alongside the paper worker. Retraining defaults to every 24 hours. Results are evaluated chronologically, with a separate model comparison holdout and a reserved strategy test interval. A candidate must beat the incumbent in out-of-sample simulation and in its forward shadow lane. The first model competes against the unscored strategy. Forward approval defaults to a seven-day observation period and 100 settled trades per lane. Use the Model Versions page to review each candidate, inspect its lineage, approve eligible candidates, and roll back to a prior approved release. Deployment changes the paper scoring lane. Drift alerts appear in the model dashboard.
+In live mode, run `../.venv/bin/python -m app.cli model-worker` from `backend/` alongside the paper worker. Retraining defaults to every 24 hours after a successful run. A failed run retries on a 15-minute backoff that doubles up to that interval, so a failure does not consume the whole day. A killed process keeps the interval claim so two workers do not start the same run. Results are evaluated chronologically, with a separate model comparison holdout and a reserved strategy test interval. A candidate must beat the incumbent in out-of-sample simulation and in its forward shadow lane. The first model competes against the unscored strategy. Forward approval defaults to a seven-day observation period and 100 settled trades per lane. Use the Model Versions page to review each candidate, inspect its lineage, approve eligible candidates, and roll back to a prior approved release. Deployment changes the paper scoring lane. Drift alerts appear in the model dashboard.
 
 ### Operating assumptions
 
-The demo starts from a fixed fictional archive, which gives reproducible results and an independent held-forward cohort. Live tests require enough collected history to build separate chronological segments, and live approval requires the configured forward period to elapse. This is a single-operator workspace. Bind the local app to loopback or use an authenticated private preview. The database uses stock Postgres and ordinary time indexes. The asynchronous execution simulator shares cash across tokens, while pandas and VectorBT calculate portfolio performance from its actual equity series.
+The demo starts from a fixed fictional archive, which gives reproducible results and an independent held-forward cohort. Live tests require enough collected history to build separate chronological segments, and live approval requires the configured forward period to elapse. This is a single-operator workspace. Bind the local app to loopback or set the admin password before listening on any other address. The database uses stock Postgres and ordinary time indexes, including on a native Windows host; Redis is not required. The asynchronous execution simulator shares cash across tokens, while pandas and VectorBT calculate portfolio performance from its actual equity series.
 
 The classifier predicts positive net quoted return after 60 minutes, measured after delayed same-pool entry. By default it filters Launch Momentum at a 0.55 probability threshold. The final head-to-head compares net portfolio returns using the shared simulator. Paper trials use a common bounded observation window and only one challenger pair is active at a time. Drift monitoring compares recent settled approved-paper outcomes against the model's out-of-sample net expectancy. The demo's 12-hour forward replay shows the approval workflow with a pending challenger.
 
